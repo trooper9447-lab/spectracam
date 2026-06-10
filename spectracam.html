@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<title>SpectraCam</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #000; overflow: hidden;
+    touch-action: manipulation;
+    -webkit-user-select: none; user-select: none;
+    font-family: 'Courier New', monospace;
+  }
+  #view { display: block; width: 100vw; height: 100vh; object-fit: cover; }
+  video { display: none; }
+
+  #msg {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 16px;
+    color: #9fb8a8; text-align: center; padding: 24px; z-index: 10;
+    background: #000;
+  }
+  #msg h1 { font-size: 26px; letter-spacing: 4px; margin: 0; color: #c8e6cf; }
+  #msg p { max-width: 320px; line-height: 1.5; font-size: 14px; margin: 0; opacity: 0.8; }
+  #startBtn {
+    background: #14241a; color: #9fe8b5; border: 1px solid #3f6b4d;
+    padding: 14px 34px; font-size: 16px; letter-spacing: 3px;
+    font-family: inherit; border-radius: 4px;
+  }
+  #startBtn:active { background: #1e3a28; }
+  .hidden { display: none !important; }
+
+  #controls {
+    position: fixed; bottom: 0; left: 0; right: 0; z-index: 5;
+    display: flex; align-items: center; gap: 14px;
+    padding: 14px 18px calc(14px + env(safe-area-inset-bottom));
+    background: linear-gradient(transparent, rgba(0,0,0,0.7));
+  }
+  #flip {
+    background: rgba(20,30,24,0.7); color: #9fe8b5;
+    border: 1px solid #3f6b4d; border-radius: 50%;
+    width: 52px; height: 52px; font-size: 22px; flex: none;
+  }
+  #intensity { flex: 1; accent-color: #6fae84; }
+  #haunt-label { color: #9fe8b5; font-size: 11px; letter-spacing: 2px; opacity: 0.8; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<video id="cam" playsinline autoplay muted></video>
+
+<div id="msg">
+  <h1>SPECTRACAM</h1>
+  <p>Point your camera at the world. SpectraCam reveals what shouldn't be there.</p>
+  <p style="font-size:12px;opacity:0.6">Requires camera permission. Tap the screen during a session to provoke activity.</p>
+  <button id="startBtn">BEGIN SCAN</button>
+  <p id="err" style="color:#e87a7a"></p>
+</div>
+
+<div id="controls" class="hidden">
+  <button id="flip">⟲</button>
+  <div style="flex:1">
+    <div id="haunt-label">HAUNTING INTENSITY</div>
+    <input id="intensity" type="range" min="0" max="100" value="55" style="width:100%">
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const video = document.getElementById('cam');
+  const canvas = document.getElementById('view');
+  const ctx = canvas.getContext('2d');
+  const msg = document.getElementById('msg');
+  const err = document.getElementById('err');
+  const controls = document.getElementById('controls');
+  const intensitySlider = document.getElementById('intensity');
+
+  let W = 0, H = 0, DPR = 1;
+  let running = false;
+  let facing = 'environment';
+  let stream = null;
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 1.5); // keep fill-rate sane on phones
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------- Camera ----------
+  async function startCamera() {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+      msg.classList.add('hidden');
+      controls.classList.remove('hidden');
+      running = true;
+    } catch (e) {
+      err.textContent = 'Camera unavailable: ' + e.name +
+        '. Check permissions, or open this file over HTTPS.';
+    }
+  }
+
+  document.getElementById('startBtn').addEventListener('click', startCamera);
+  document.getElementById('flip').addEventListener('click', () => {
+    facing = facing === 'environment' ? 'user' : 'environment';
+    startCamera();
+  });
+
+  // ---------- Noise tiles (pre-rendered film grain) ----------
+  const NOISE_TILES = [];
+  (function makeNoise() {
+    for (let t = 0; t < 4; t++) {
+      const c = document.createElement('canvas');
+      c.width = 256; c.height = 256;
+      const nctx = c.getContext('2d');
+      const img = nctx.createImageData(256, 256);
+      for (let i = 0; i < img.data.length; i += 4) {
+        const v = Math.random() * 255;
+        img.data[i] = img.data[i + 1] = img.data[i + 2] = v;
+        img.data[i + 3] = 28;
+      }
+      nctx.putImageData(img, 0, 0);
+      NOISE_TILES.push(c);
+    }
+  })();
+
+  // ---------- Haunting state ----------
+  let time = 0;
+  let flicker = 1;            // global brightness multiplier
+  let glitchTimer = 0;        // > 0 while a glitch burst is active
+  let nextEvent = 4;          // seconds until next scare event
+  let ghosts = [];            // active apparitions
+  let emf = 0.1;              // EMF meter level 0..1
+  let emfTarget = 0.1;
+  let entityMsgTimer = 0;
+  let whisperTimer = 0;
+  const WHISPERS = ['ENTITY DETECTED', 'COLD SPOT', 'SIGNAL INTERFERENCE',
+                    'DO NOT TURN AROUND', 'IT SEES YOU', 'MOTION ANOMALY',
+                    'TEMPERATURE DROP -12°', 'EVP CAPTURED'];
+  let whisperText = '';
+
+  function intensity() { return intensitySlider.value / 100; }
+
+  function spawnGhost(x, y) {
+    const fromEdge = x === undefined;
+    ghosts.push({
+      x: fromEdge ? (Math.random() < 0.5 ? -60 : W + 60) : x,
+      y: fromEdge ? H * (0.2 + Math.random() * 0.5) : y,
+      vx: (Math.random() - 0.5) * 30,
+      vy: -8 - Math.random() * 14,
+      size: 50 + Math.random() * 70,
+      life: 0, maxLife: 4 + Math.random() * 4,
+      sway: Math.random() * Math.PI * 2,
+      kind: Math.random() < 0.7 ? 'wisp' : 'figure'
+    });
+    if (ghosts.length && fromEdge) {
+      // Drift toward center
+      const g = ghosts[ghosts.length - 1];
+      g.vx = (W / 2 - g.x) * 0.02 + (Math.random() - 0.5) * 10;
+    }
+  }
+
+  // Tap to provoke activity
+  canvas.addEventListener('pointerdown', e => {
+    if (!running) return;
+    spawnGhost(e.clientX, e.clientY - 40);
+    emfTarget = Math.min(1, emfTarget + 0.4);
+    glitchTimer = Math.max(glitchTimer, 0.15);
+  });
+
+  // ---------- Update ----------
+  function update(dt) {
+    time += dt;
+    const I = intensity();
+
+    // Flicker: mostly steady, occasional dips scaled by intensity
+    flicker += ((1 - flicker) * 6) * dt;
+    if (Math.random() < dt * (0.4 + I * 2.5)) flicker = 0.55 + Math.random() * 0.3;
+    if (Math.random() < dt * I * 0.25) flicker = 0.15; // hard blackout blink
+
+    // Scheduled scare events
+    nextEvent -= dt * (0.5 + I * 1.5);
+    if (nextEvent <= 0) {
+      const r = Math.random();
+      if (r < 0.45) spawnGhost();
+      else if (r < 0.7) glitchTimer = 0.2 + Math.random() * 0.4;
+      else {
+        whisperText = WHISPERS[(Math.random() * WHISPERS.length) | 0];
+        whisperTimer = 2.2;
+        emfTarget = Math.min(1, emfTarget + 0.5);
+      }
+      nextEvent = 3 + Math.random() * 7;
+    }
+
+    if (glitchTimer > 0) glitchTimer -= dt;
+    if (whisperTimer > 0) whisperTimer -= dt;
+
+    // EMF drifts toward target, target decays; ghosts push it up
+    emfTarget = Math.max(0.08, emfTarget - dt * 0.12);
+    if (ghosts.length) emfTarget = Math.max(emfTarget, 0.5 + ghosts.length * 0.15);
+    emf += (emfTarget - emf) * 3 * dt;
+    emf += (Math.random() - 0.5) * 0.06; // jitter
+    emf = Math.max(0, Math.min(1, emf));
+
+    // Ghosts
+    for (const g of ghosts) {
+      g.life += dt;
+      g.sway += dt * 1.6;
+      g.x += (g.vx + Math.sin(g.sway) * 18) * dt;
+      g.y += g.vy * dt;
+    }
+    ghosts = ghosts.filter(g => g.life < g.maxLife);
+  }
+
+  // ---------- Draw ----------
+  function videoRect() {
+    // cover-fit the video into the canvas
+    const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+    const scale = Math.max(W / vw, H / vh);
+    const dw = vw * scale, dh = vh * scale;
+    return { x: (W - dw) / 2, y: (H - dh) / 2, w: dw, h: dh };
+  }
+
+  function draw() {
+    const I = intensity();
+    const r = videoRect();
+    const mirror = facing === 'user';
+
+    ctx.save();
+    if (mirror) { ctx.translate(W, 0); ctx.scale(-1, 1); }
+
+    // --- Base haunted grade ---
+    const desat = 1 - 0.65 * I;
+    const bright = flicker * (1 - 0.15 * I);
+    ctx.filter = `saturate(${desat}) contrast(${1 + 0.25 * I}) brightness(${bright}) sepia(${0.35 * I}) hue-rotate(${70 * I}deg)`;
+    ctx.drawImage(video, r.x, r.y, r.w, r.h);
+    ctx.filter = 'none';
+
+    // --- Spirit double-exposure (ghost trail of reality itself) ---
+    if (I > 0.15) {
+      const off = 3 + Math.sin(time * 2.7) * 3 + I * 4;
+      ctx.globalAlpha = 0.12 * I + (glitchTimer > 0 ? 0.15 : 0);
+      ctx.globalCompositeOperation = 'screen';
+      ctx.filter = `hue-rotate(${140}deg) saturate(2)`;
+      ctx.drawImage(video, r.x + off, r.y, r.w, r.h);
+      ctx.filter = 'none';
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 1;
+    }
+
+    // --- Glitch slices ---
+    if (glitchTimer > 0 && video.videoWidth) {
+      const slices = 3 + (Math.random() * 4 | 0);
+      for (let i = 0; i < slices; i++) {
+        const sy = Math.random() * video.videoHeight;
+        const sh = 10 + Math.random() * 40;
+        const dy = r.y + (sy / video.videoHeight) * r.h;
+        const dh = (sh / video.videoHeight) * r.h;
+        const shift = (Math.random() - 0.5) * 80 * I;
+        ctx.drawImage(video, 0, sy, video.videoWidth, sh,
+                      r.x + shift, dy, r.w, dh);
+      }
+    }
+
+    ctx.restore(); // un-mirror; overlays below are screen-space
+
+    // --- Apparitions ---
+    for (const g of ghosts) drawGhost(g, I);
+
+    // --- Film grain ---
+    const tile = NOISE_TILES[(time * 24 | 0) % NOISE_TILES.length];
+    ctx.globalAlpha = 0.25 + 0.55 * I;
+    const ox = Math.random() * 256, oy = Math.random() * 256;
+    for (let x = -ox; x < W; x += 256)
+      for (let y = -oy; y < H; y += 256)
+        ctx.drawImage(tile, x, y);
+    ctx.globalAlpha = 1;
+
+    // --- Scanlines ---
+    if (I > 0.2) {
+      ctx.fillStyle = 'rgba(0,0,0,0.18)';
+      const lh = 3;
+      for (let y = (time * 30 % (lh * 2)); y < H; y += lh * 2) ctx.fillRect(0, y, W, lh * 0.8);
+    }
+
+    // --- Vignette ---
+    const vg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.3,
+                                        W / 2, H / 2, Math.max(W, H) * 0.75);
+    vg.addColorStop(0, 'rgba(0,0,0,0)');
+    vg.addColorStop(1, `rgba(0,0,0,${0.55 + 0.35 * I})`);
+    ctx.fillStyle = vg;
+    ctx.fillRect(0, 0, W, H);
+
+    drawHUD(I);
+  }
+
+  function drawGhost(g, I) {
+    const k = g.life / g.maxLife;
+    // fade in, hold, fade out
+    let a = k < 0.2 ? k / 0.2 : k > 0.75 ? (1 - k) / 0.25 : 1;
+    a *= 0.16 + 0.34 * I;
+    const s = g.size * (1 + k * 0.4);
+
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.globalCompositeOperation = 'screen';
+
+    if (g.kind === 'wisp') {
+      const grd = ctx.createRadialGradient(g.x, g.y, 0, g.x, g.y, s);
+      grd.addColorStop(0, 'rgba(200,235,215,0.9)');
+      grd.addColorStop(0.5, 'rgba(140,190,170,0.35)');
+      grd.addColorStop(1, 'rgba(140,190,170,0)');
+      ctx.fillStyle = grd;
+      ctx.beginPath(); ctx.arc(g.x, g.y, s, 0, Math.PI * 2); ctx.fill();
+      // trailing tail
+      const grd2 = ctx.createRadialGradient(g.x, g.y + s * 0.8, 0, g.x, g.y + s * 0.8, s * 0.7);
+      grd2.addColorStop(0, 'rgba(170,210,190,0.4)');
+      grd2.addColorStop(1, 'rgba(170,210,190,0)');
+      ctx.fillStyle = grd2;
+      ctx.beginPath(); ctx.arc(g.x, g.y + s * 0.8, s * 0.7, 0, Math.PI * 2); ctx.fill();
+    } else {
+      // Humanoid figure: head + tapering shroud
+      const grd = ctx.createLinearGradient(g.x, g.y - s, g.x, g.y + s * 1.6);
+      grd.addColorStop(0, 'rgba(210,230,220,0.85)');
+      grd.addColorStop(1, 'rgba(210,230,220,0)');
+      ctx.fillStyle = grd;
+      ctx.beginPath();
+      ctx.arc(g.x, g.y - s * 0.55, s * 0.32, Math.PI, 0); // head
+      ctx.quadraticCurveTo(g.x + s * 0.5, g.y + s * 0.3, g.x + s * 0.3, g.y + s * 1.5);
+      ctx.lineTo(g.x - s * 0.3, g.y + s * 1.5);
+      ctx.quadraticCurveTo(g.x - s * 0.5, g.y + s * 0.3, g.x - s * 0.32, g.y - s * 0.55);
+      ctx.closePath();
+      ctx.fill();
+      // hollow eyes
+      ctx.globalCompositeOperation = 'multiply';
+      ctx.fillStyle = 'rgba(10,15,12,0.9)';
+      ctx.beginPath(); ctx.ellipse(g.x - s * 0.11, g.y - s * 0.55, s * 0.06, s * 0.09, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(g.x + s * 0.11, g.y - s * 0.55, s * 0.06, s * 0.09, 0, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawHUD(I) {
+    const pad = 16;
+    ctx.font = '12px "Courier New", monospace';
+    ctx.textAlign = 'left';
+
+    // REC + timestamp
+    const blink = Math.sin(time * 4) > 0;
+    if (blink) {
+      ctx.fillStyle = '#ff4040';
+      ctx.beginPath(); ctx.arc(pad + 6, pad + 8, 6, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = 'rgba(220,235,225,0.85)';
+    ctx.fillText('REC', pad + 18, pad + 12);
+    const d = new Date();
+    const ts = d.toLocaleTimeString([], { hour12: false }) + '  ' + d.toLocaleDateString();
+    ctx.fillText(ts, pad, pad + 30);
+    ctx.fillText('SPECTRAL FILTER v2.3', pad, pad + 46);
+
+    // EMF meter (top right)
+    const mw = 110, mh = 10;
+    const mx = W - pad - mw, my = pad + 4;
+    ctx.fillStyle = 'rgba(220,235,225,0.7)';
+    ctx.fillText('EMF', mx, my - 2);
+    ctx.strokeStyle = 'rgba(220,235,225,0.5)';
+    ctx.strokeRect(mx, my + 2, mw, mh);
+    const hue = 120 - emf * 120; // green -> red
+    ctx.fillStyle = `hsl(${hue},85%,55%)`;
+    ctx.fillRect(mx + 1, my + 3, (mw - 2) * emf, mh - 2);
+    if (emf > 0.75 && blink) {
+      ctx.fillStyle = '#ff6a6a';
+      ctx.textAlign = 'right';
+      ctx.fillText('⚠ ANOMALY', W - pad, my + 30);
+      ctx.textAlign = 'left';
+    }
+
+    // Whisper text (center)
+    if (whisperTimer > 0) {
+      const a = Math.min(1, whisperTimer) * (0.4 + 0.6 * I);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = '#cfe8d8';
+      ctx.font = `${Math.max(16, W * 0.045)}px "Courier New", monospace`;
+      ctx.textAlign = 'center';
+      const jx = (Math.random() - 0.5) * 3, jy = (Math.random() - 0.5) * 3;
+      ctx.fillText(whisperText, W / 2 + jx, H * 0.4 + jy);
+      ctx.globalAlpha = 1;
+      ctx.textAlign = 'left';
+    }
+
+    // Corner brackets — viewfinder feel
+    ctx.strokeStyle = 'rgba(220,235,225,0.35)';
+    ctx.lineWidth = 2;
+    const b = 22, m = 12, bottomPad = 86;
+    [[m, m, 1, 1], [W - m, m, -1, 1], [m, H - bottomPad, 1, -1], [W - m, H - bottomPad, -1, -1]]
+      .forEach(([x, y, sx, sy]) => {
+        ctx.beginPath();
+        ctx.moveTo(x + b * sx, y);
+        ctx.lineTo(x, y);
+        ctx.lineTo(x, y + b * sy);
+        ctx.stroke();
+      });
+  }
+
+  // ---------- Loop ----------
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min((now - last) / 1000, 1 / 15);
+    last = now;
+    if (running && video.readyState >= 2) {
+      update(dt);
+      draw();
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
